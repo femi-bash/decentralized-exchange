@@ -570,3 +570,84 @@
         
         (ok true))
 )
+
+(define-public (stake-in-farm (pool-id uint) (amount uint))
+    (let (
+        (provider-info (unwrap! (map-get? liquidity-providers { pool-id: pool-id, provider: tx-sender }) ERR-NOT-AUTHORIZED))
+        (farm (unwrap! (map-get? yield-farms { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+    )
+    
+    ;; Update rewards before changing stakes
+    (try! (update-farm-rewards pool-id))
+    
+    ;; Update provider stake
+    (map-set liquidity-providers
+        { pool-id: pool-id, provider: tx-sender }
+        (merge provider-info {
+            staked-amount: (+ (get staked-amount provider-info) amount),
+            last-stake-block: stacks-block-height
+        })
+    )
+    
+    ;; Update farm total stake
+    (map-set yield-farms
+        { pool-id: pool-id }
+        (merge farm {
+            total-staked: (+ (get total-staked farm) amount)
+        })
+    )
+    
+    (ok true))
+)
+
+;; Price oracle functions
+
+(define-public (update-price-oracle (pool-id uint))
+    (let (
+        (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+        (time-elapsed (- stacks-block-height (get price-timestamp pool)))
+        (price-cumulative (* (/ (get reserve-y pool) (get reserve-x pool)) time-elapsed))
+    )
+    
+    (map-set pools
+        { pool-id: pool-id }
+        (merge pool {
+            price-cumulative-last: (+ (get price-cumulative-last pool) price-cumulative),
+            price-timestamp: stacks-block-height,
+            twap: (/ price-cumulative time-elapsed)
+        })
+    )
+    
+    (var-set price-oracle-last-update stacks-block-height)
+    (ok true))
+)
+
+;; Enhanced governance functions
+
+(define-public (delegate-votes (delegate-to principal))
+    (let (
+        (current-stake (unwrap! (map-get? governance-stakes { staker: tx-sender }) ERR-NOT-AUTHORIZED))
+    )
+    
+    (map-set governance-stakes
+        { staker: tx-sender }
+        (merge current-stake {
+            delegation: (some delegate-to)
+        })
+    )
+    
+    (ok true))
+)
+
+(define-public (propose-parameter-change (parameter-name (string-ascii 64)) (new-value uint))
+    (let (
+        (proposer-stake (unwrap! (map-get? governance-stakes { staker: tx-sender }) ERR-NOT-AUTHORIZED))
+    )
+    
+    ;; Check if proposer has enough stake
+    (asserts! (>= (get power proposer-stake) (var-get governance-threshold)) ERR-NOT-AUTHORIZED)
+    
+    ;; Implement proposal logic here
+    
+    (ok true))
+)
