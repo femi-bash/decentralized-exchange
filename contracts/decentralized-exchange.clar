@@ -192,3 +192,262 @@
     
     (ok true))
 )
+
+(define-private (check-and-execute-swap (pool-id uint) (amount-in uint))
+    (let (
+        (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+        (output (unwrap! (calculate-swap-output pool-id amount-in true) ERR-POOL-NOT-FOUND))
+    )
+    
+    ;; Execute swap
+    (try! (execute-single-swap pool-id amount-in (get output output)))
+    
+    (ok (get output output)))
+)
+
+;; Read-only functions
+(define-read-only (get-pool-details (pool-id uint))
+    (match (map-get? pools { pool-id: pool-id })
+        pool-info (ok pool-info)
+        (err ERR-POOL-NOT-FOUND)
+    )
+)
+
+(define-read-only (get-twap-price (pool-id uint))
+    (match (map-get? pools { pool-id: pool-id })
+        pool-info 
+        (let (
+            (time-elapsed (- stacks-block-height (get price-timestamp pool-info)))
+        )
+        (if (>= time-elapsed ORACLE-VALIDITY-PERIOD)
+            (err ERR-ORACLE-STALE)
+            (ok (get twap pool-info))))
+        (err ERR-POOL-NOT-FOUND)
+    )
+)
+
+(define-read-only (calculate-swap-output (pool-id uint) (input-amount uint) (is-x-to-y bool))
+    (match (map-get? pools { pool-id: pool-id })
+        pool-info 
+        (let (
+            (reserve-in (if is-x-to-y (get reserve-x pool-info) (get reserve-y pool-info)))
+            (reserve-out (if is-x-to-y (get reserve-y pool-info) (get reserve-x pool-info)))
+            (fee-adjustment (- FEE-DENOMINATOR (get fee-rate pool-info)))
+        )
+        (ok {
+            output: (/ (* input-amount (* reserve-out fee-adjustment)) 
+                      (+ (* reserve-in FEE-DENOMINATOR) (* input-amount fee-adjustment))),
+            fee: (/ (* input-amount (get fee-rate pool-info)) FEE-DENOMINATOR)
+        }))
+        (err ERR-POOL-NOT-FOUND)
+    )
+)
+
+(define-read-only (calculate-rewards (pool-id uint) (staker principal))
+    (match (map-get? liquidity-providers { pool-id: pool-id, provider: staker })
+        provider-info
+        (match (map-get? yield-farms { pool-id: pool-id })
+            farm
+            (let (
+                (blocks-elapsed (- stacks-block-height (get last-stake-block provider-info)))
+                (reward-rate (get reward-per-block farm))
+                (stake-amount (get staked-amount provider-info))
+                (total-staked (get total-staked farm))
+            )
+            (ok (if (is-eq total-staked u0)
+                u0
+                (* (* blocks-elapsed reward-rate) (/ stake-amount total-staked)))))
+            (err ERR-POOL-NOT-FOUND))
+        (err ERR-NOT-AUTHORIZED)
+    )
+)
+
+(define-read-only (get-provider-info (pool-id uint) (provider principal))
+    (match (map-get? liquidity-providers { pool-id: pool-id, provider: provider })
+        provider-info (ok provider-info)
+        (err ERR-NOT-AUTHORIZED)
+    )
+)
+
+;; Public functions
+
+;; Updated public functions with proper trait handling
+
+(define-public (create-pool (token-x <ft-trait>) (token-y <ft-trait>) (initial-x uint) (initial-y uint))
+    (let (
+        (pool-id (var-get next-pool-id))
+        (token-x-principal (contract-of token-x))
+        (token-y-principal (contract-of token-y))
+    )
+    (asserts! (not (is-eq token-x-principal token-y-principal)) ERR-INVALID-PAIR)
+    (asserts! (> initial-x u0) ERR-ZERO-LIQUIDITY)
+    (asserts! (> initial-y u0) ERR-ZERO-LIQUIDITY)
+    
+    ;; Transfer initial liquidity
+    (try! (contract-call? token-x transfer initial-x tx-sender (as-contract tx-sender) none))
+    (try! (contract-call? token-y transfer initial-y tx-sender (as-contract tx-sender) none))
+    
+    ;; Create pool
+    (map-set pools 
+        { pool-id: pool-id }
+        (tuple
+            (token-x token-x-principal)
+            (token-y token-y-principal)
+            (reserve-x initial-x)
+            (reserve-y initial-y)
+            (total-supply INITIAL-LIQUIDITY-TOKENS)
+            (fee-rate u30) ;; 0.3% default fee
+            (last-block stacks-block-height)
+            (cumulative-fee-x u0)
+            (cumulative-fee-y u0)
+            (price-cumulative-last u0)
+            (price-timestamp stacks-block-height)
+            (twap u0)
+        )
+    )
+    
+    ;; Set initial liquidity provider
+    (map-set liquidity-providers
+        { pool-id: pool-id, provider: tx-sender }
+        {
+            shares: INITIAL-LIQUIDITY-TOKENS,
+            rewards-claimed: u0,
+            staked-amount: u0,
+            last-stake-block: stacks-block-height,
+            fee-growth-checkpoint-x: u0,
+            fee-growth-checkpoint-y: u0,
+            unclaimed-fees-x: u0,
+            unclaimed-fees-y: u0
+        }
+    )
+    
+    ;; Increment pool ID
+    (var-set next-pool-id (+ pool-id u1))
+    (ok pool-id)))
+
+(define-public (add-liquidity (pool-id uint) (token-x <ft-trait>) (token-y <ft-trait>) (amount-x uint) (amount-y uint) (min-shares uint))
+    (let (
+        (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+        (shares-to-mint (calculate-liquidity-shares amount-x amount-y (get reserve-x pool) (get reserve-y pool) (get total-supply pool)))
+    )
+    ;; Validate token addresses match pool
+    (asserts! (is-eq (contract-of token-x) (get token-x pool)) ERR-INVALID-PAIR)
+    (asserts! (is-eq (contract-of token-y) (get token-y pool)) ERR-INVALID-PAIR)
+    (asserts! (>= shares-to-mint min-shares) ERR-MIN-TOKENS)
+    
+    ;; Transfer tokens
+    (try! (contract-call? token-x transfer amount-x tx-sender (as-contract tx-sender) none))
+    (try! (contract-call? token-y transfer amount-y tx-sender (as-contract tx-sender) none))
+    
+    ;; Update pool
+    (map-set pools
+        { pool-id: pool-id }
+        (merge pool {
+            reserve-x: (+ (get reserve-x pool) amount-x),
+            reserve-y: (+ (get reserve-y pool) amount-y),
+            total-supply: (+ (get total-supply pool) shares-to-mint)
+        })
+    )
+    
+    ;; Update provider
+    (match (map-get? liquidity-providers { pool-id: pool-id, provider: tx-sender })
+        prev-balance
+        (map-set liquidity-providers
+            { pool-id: pool-id, provider: tx-sender }
+            (merge prev-balance {
+                shares: (+ (get shares prev-balance) shares-to-mint)
+            })
+        )
+        (map-set liquidity-providers
+            { pool-id: pool-id, provider: tx-sender }
+            {
+                shares: shares-to-mint,
+                rewards-claimed: u0,
+                staked-amount: u0,
+                last-stake-block: stacks-block-height,
+                fee-growth-checkpoint-x: u0,
+                fee-growth-checkpoint-y: u0,
+                unclaimed-fees-x: u0,
+                unclaimed-fees-y: u0
+            }
+        )
+    )
+    
+    (ok shares-to-mint))
+)
+
+(define-public (swap-exact-x-for-y (pool-id uint) (token-x <ft-trait>) (token-y <ft-trait>) (amount-x uint) (min-y uint))
+    (let (
+        (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+        (swap-output (unwrap! (calculate-swap-output pool-id amount-x true) ERR-POOL-NOT-FOUND))
+        (output-amount (get output swap-output))
+        (fee-amount (get fee swap-output))
+    )
+    
+    ;; Validations
+    (asserts! (is-eq (contract-of token-x) (get token-x pool)) ERR-INVALID-PAIR)
+    (asserts! (is-eq (contract-of token-y) (get token-y pool)) ERR-INVALID-PAIR)
+    (asserts! (>= output-amount min-y) ERR-MIN-TOKENS)
+    (asserts! (check-price-impact amount-x (get reserve-x pool)) ERR-PRICE-IMPACT-HIGH)
+    
+    ;; Transfer tokens
+    (try! (contract-call? token-x transfer amount-x tx-sender (as-contract tx-sender) none))
+    (try! (as-contract (contract-call? token-y transfer output-amount (as-contract tx-sender) tx-sender none)))
+    
+    ;; Update pool
+    (map-set pools
+        { pool-id: pool-id }
+        (merge pool {
+            reserve-x: (+ (get reserve-x pool) amount-x),
+            reserve-y: (- (get reserve-y pool) output-amount),
+            last-block: stacks-block-height
+        })
+    )
+    
+    ;; Update protocol fees
+    (var-set total-fees-collected (+ (var-get total-fees-collected) fee-amount))
+    
+    (ok output-amount))
+)
+
+
+;; Governance functions
+
+;; Update stake-governance to use the variable governance token
+;; Governance functions
+(define-public (stake-governance (token <ft-trait>) (amount uint) (lock-blocks uint))
+    (let 
+        (
+            (current-stake (default-to 
+                {
+                    amount: u0, 
+                    power: u0, 
+                    lock-until: u0, 
+                    delegation: none
+                } 
+                (map-get? governance-stakes { staker: tx-sender })
+            ))
+            (gov-token (unwrap! (var-get governance-token) ERR-GOVERNANCE-TOKEN-NOT-SET))
+            (power (* amount (+ u1 (/ lock-blocks u1000))))
+        )
+        
+        ;; Verify correct token
+        (asserts! (is-eq (contract-of token) gov-token) ERR-NOT-AUTHORIZED)
+        
+        ;; Transfer governance tokens
+        (try! (contract-call? token transfer amount tx-sender (as-contract tx-sender) none))
+        
+        ;; Update stake
+        (map-set governance-stakes
+            { staker: tx-sender }
+            {
+                amount: (+ (get amount current-stake) amount),
+                power: (+ (get power current-stake) power),
+                lock-until: (+ stacks-block-height lock-blocks),
+                delegation: (get delegation current-stake)
+            }
+        )
+        
+        (ok power)
+    )
+)
