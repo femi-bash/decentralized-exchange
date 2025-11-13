@@ -429,10 +429,14 @@
             ))
             (gov-token (unwrap! (var-get governance-token) ERR-GOVERNANCE-TOKEN-NOT-SET))
             (power (* amount (+ u1 (/ lock-blocks u1000))))
+            (new-amount (+ (get amount current-stake) amount))
+            (new-lock-until (+ stacks-block-height lock-blocks))
         )
         
         ;; Verify correct token
         (asserts! (is-eq (contract-of token) gov-token) ERR-NOT-AUTHORIZED)
+        (asserts! (> amount u0) ERR-INSUFFICIENT-BALANCE)
+        (asserts! (> lock-blocks u0) ERR-NOT-AUTHORIZED)
         
         ;; Transfer governance tokens
         (try! (contract-call? token transfer amount tx-sender (as-contract tx-sender) none))
@@ -441,9 +445,9 @@
         (map-set governance-stakes
             { staker: tx-sender }
             {
-                amount: (+ (get amount current-stake) amount),
+                amount: new-amount,
                 power: (+ (get power current-stake) power),
-                lock-until: (+ stacks-block-height lock-blocks),
+                lock-until: new-lock-until,
                 delegation: (get delegation current-stake)
             }
         )
@@ -456,6 +460,7 @@
 (define-public (set-governance-token (token principal))
     (begin
         (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        (asserts! (is-standard token) ERR-NOT-AUTHORIZED)
         (ok (var-set governance-token (some token)))
     )
 )
@@ -478,12 +483,14 @@
 (define-public (flash-swap (pool-id uint) (token-x <ft-trait>) (token-y <ft-trait>) (amount-x uint) (callback-contract <flash-loan-callback-trait>))
     (let (
         (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+        (callback-principal (contract-of callback-contract))
         (loan-id (var-get next-loan-id))
         (fee (* amount-x FLASH-LOAN-FEE))
     )
     ;; Validate token matches pool
     (asserts! (is-eq (contract-of token-x) (get token-x pool)) ERR-INVALID-PAIR)
     (asserts! (is-eq (contract-of token-y) (get token-y pool)) ERR-INVALID-PAIR)
+    (asserts! (is-standard callback-principal) ERR-NOT-AUTHORIZED)
     
     ;; Create flash loan record
     (map-set flash-loans
@@ -554,8 +561,12 @@
 ;; Yield farming functions
 
 (define-public (create-farm (pool-id uint) (reward-token principal) (reward-rate uint))
-    (begin
+    (let (
+        (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+    )
         (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        (asserts! (is-standard reward-token) ERR-NOT-AUTHORIZED)
+        (asserts! (> reward-rate u0) ERR-NOT-AUTHORIZED)
         
         (map-set yield-farms
             { pool-id: pool-id }
@@ -573,6 +584,7 @@
 
 (define-public (stake-in-farm (pool-id uint) (amount uint))
     (let (
+        (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
         (provider-info (unwrap! (map-get? liquidity-providers { pool-id: pool-id, provider: tx-sender }) ERR-NOT-AUTHORIZED))
         (farm (unwrap! (map-get? yield-farms { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
     )
