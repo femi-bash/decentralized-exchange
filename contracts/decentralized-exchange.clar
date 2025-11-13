@@ -451,3 +451,122 @@
         (ok power)
     )
 )
+
+;; Add governance token management functions
+(define-public (set-governance-token (token principal))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        (ok (var-set governance-token (some token)))
+    )
+)
+
+(define-public (get-governance-token)
+    (ok (var-get governance-token))
+)
+
+;; Emergency functions
+
+(define-public (toggle-emergency-shutdown)
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        (ok (var-set emergency-shutdown (not (var-get emergency-shutdown))))
+    )
+)
+
+;; Enhanced swap functions with flash loan support
+
+(define-public (flash-swap (pool-id uint) (token-x <ft-trait>) (token-y <ft-trait>) (amount-x uint) (callback-contract <flash-loan-callback-trait>))
+    (let (
+        (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND))
+        (loan-id (var-get next-loan-id))
+        (fee (* amount-x FLASH-LOAN-FEE))
+    )
+    ;; Validate token matches pool
+    (asserts! (is-eq (contract-of token-x) (get token-x pool)) ERR-INVALID-PAIR)
+    (asserts! (is-eq (contract-of token-y) (get token-y pool)) ERR-INVALID-PAIR)
+    
+    ;; Create flash loan record
+    (map-set flash-loans
+        { loan-id: loan-id }
+        {
+            borrower: tx-sender,
+            amount: amount-x,
+            token: (contract-of token-x),
+            due-block: (+ stacks-block-height u1)
+        }
+    )
+    
+    ;; Transfer tokens to borrower
+    (try! (as-contract (contract-call? token-x transfer 
+        amount-x 
+        (as-contract tx-sender) 
+        tx-sender 
+        none)))
+    
+    ;; Execute callback
+    (try! (contract-call? callback-contract execute-flash-swap loan-id pool-id))
+    
+    ;; Verify repayment
+    (let ((updated-pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR-POOL-NOT-FOUND)))
+        (asserts! (>= (get reserve-x updated-pool) (+ amount-x fee)) ERR-FLASH-LOAN-FAILED)
+        
+        ;; Update state
+        (var-set next-loan-id (+ loan-id u1))
+        (var-set total-fees-collected (+ (var-get total-fees-collected) fee))
+        
+        (ok loan-id)))
+)
+
+;; Update the flash loan callbacks
+(define-public (execute-flash-swap (loan-id uint) (pool-id uint))
+    (let ((loan (unwrap! (map-get? flash-loans { loan-id: loan-id }) ERR-POOL-NOT-FOUND)))
+        (asserts! (is-eq tx-sender (get borrower loan)) ERR-NOT-AUTHORIZED)
+        (asserts! (<= stacks-block-height (get due-block loan)) ERR-EXPIRED)
+        
+        ;; Implementation specific to the callback
+        ;; This should be implemented by the contract calling flash-swap
+        
+        (ok true))
+)
+
+;; Multi-hop swap functionality
+
+(define-public (multi-hop-swap (path (list 10 uint)) (amount-in uint) (min-amount-out uint))
+    (let (
+        (first-pool (unwrap! (map-get? pools { pool-id: (unwrap! (element-at path u0) ERR-INVALID-PAIR) }) ERR-POOL-NOT-FOUND))
+        (final-amount (fold execute-swap-step path amount-in))
+    )
+    
+    ;; Verify final amount meets minimum
+    (asserts! (>= final-amount min-amount-out) ERR-SLIPPAGE-TOO-HIGH)
+    
+    (ok final-amount))
+)
+
+;; Helper function for multi-hop swap that works with fold
+(define-private (execute-swap-step (pool-id uint) (amount-in uint))
+    (match (check-and-execute-swap pool-id amount-in)
+        success-amount amount-in
+        error-code amount-in
+    )
+)
+
+;; Yield farming functions
+
+(define-public (create-farm (pool-id uint) (reward-token principal) (reward-rate uint))
+    (begin
+        (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+        
+        (map-set yield-farms
+            { pool-id: pool-id }
+            {
+                reward-token: reward-token,
+                reward-per-block: reward-rate,
+                total-staked: u0,
+                last-reward-block: stacks-block-height,
+                accumulated-reward-per-share: u0
+            }
+        )
+        
+        (ok true))
+)
